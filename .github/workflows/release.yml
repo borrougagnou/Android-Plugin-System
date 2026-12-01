@@ -1,0 +1,205 @@
+name: Publish release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (for example v1.2.3)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark this GitHub Release as a pre-release'
+        required: false
+        type: boolean
+        default: false
+
+# Only a manually started run can publish. This permission allows creating
+# the release and its tag; the ordinary build workflow stays read-only.
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Validate version and calculate Android versionCode
+        env:
+          RELEASE_TAG_INPUT: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          tag = os.environ["RELEASE_TAG_INPUT"]
+          match = re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag)
+          if not match:
+              sys.exit("Invalid version: use vMAJOR.MINOR.PATCH, for example v1.2.3")
+
+          major, minor, patch = (int(part) for part in match.groups())
+          # Android/Play versionCode must fit below 2,100,000,000. The fixed
+          # ranges keep versionCode strictly ordered by semantic version.
+          if major > 2099 or minor > 999 or patch > 999:
+              sys.exit("Version range exceeded: MAJOR <= 2099, MINOR/PATCH <= 999")
+          version_code = major * 1_000_000 + minor * 1_000 + patch
+          if version_code == 0:
+              sys.exit("v0.0.0 is not a valid release version")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"RELEASE_TAG={tag}\n")
+              env.write(f"RELEASE_VERSION={tag[1:]}\n")
+              env.write(f"RELEASE_VERSION_CODE={version_code}\n")
+          print(f"Building {tag} (Android versionCode {version_code})")
+          PY
+
+      - name: Check out selected commit
+        uses: actions/checkout@v7
+
+      - name: Check that the release tag is unused
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "Release tag ${RELEASE_TAG} already exists. Choose a new version."
+            exit 1
+          fi
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-37.0 build-tools;36.0.0'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Restore signing keystore from GitHub Secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -z "$KEYSTORE_BASE64" || -z "$STORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
+            echo "Missing Android signing secrets. See README.md: Manual GitHub Releases."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release-keystore.jks"
+          chmod 600 "$RUNNER_TEMP/release-keystore.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.jks" >> "$GITHUB_ENV"
+
+      - name: Set sample plugin version for this build
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          manifest_path = Path("greeter-plugin/src/main/plugin.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          manifest["version"] = os.environ["RELEASE_VERSION"]
+          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Test and build signed release APKs and plugin ZIP
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew :plugin-api:test :app:assembleRelease :greeter-plugin:makePluginZip \
+            -PbuildAbiSplits=true \
+            -PreleaseVersion="$RELEASE_VERSION" \
+            -PreleaseVersionCode="$RELEASE_VERSION_CODE" \
+            --stacktrace
+
+      # Sign each final APK explicitly, including ABI split outputs. Do this
+      # after zipalign, so every asset uploaded to GitHub is installable with
+      # the same permanent key, regardless of AGP output-signing behavior.
+      - name: Sign all release APKs
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/*.apk)
+          if (( ${#apks[@]} == 0 )); then
+            echo "No release APKs were produced"
+            exit 1
+          fi
+          signed_dir="$RUNNER_TEMP/signed-apks"
+          mkdir -p "$signed_dir"
+          for apk in "${apks[@]}"; do
+            name="$(basename "$apk")"
+            aligned="$signed_dir/aligned-$name"
+            signed="$signed_dir/signed-$name"
+            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -f 4 "$apk" "$aligned"
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+              --ks "$ANDROID_KEYSTORE_PATH" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --key-pass env:ANDROID_KEY_PASSWORD \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --out "$signed" "$aligned"
+            mv "$signed" "$apk"
+            echo "Signed $name"
+          done
+
+      - name: Verify APK signatures and plugin ZIP version
+        run: |
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/*.apk)
+          if (( ${#apks[@]} == 0 )); then
+            echo "No release APKs were produced"
+            exit 1
+          fi
+          for apk in "${apks[@]}"; do
+            echo "Verifying $(basename "$apk")"
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --min-sdk-version 26 "$apk"
+          done
+          python3 - <<'PY'
+          import json
+          import os
+          import zipfile
+
+          with zipfile.ZipFile("greeter-plugin/build/outputs/plugin/Greeter.zip") as plugin:
+              assert "classes.dex" in plugin.namelist()
+              metadata = json.loads(plugin.read("plugin.json"))
+              assert metadata["version"] == os.environ["RELEASE_VERSION"]
+              assert metadata["apiVersion"] == 1
+          PY
+
+      - name: Create tag and publish GitHub Release with downloadable files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/*.apk)
+          release_flags=()
+          if [[ "$PRERELEASE" == "true" ]]; then
+            release_flags+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" \
+            "${apks[@]}" \
+            greeter-plugin/build/outputs/plugin/Greeter.zip \
+            --target "$GITHUB_SHA" \
+            --title "$RELEASE_TAG" \
+            --generate-notes \
+            "${release_flags[@]}"
+          url="$(gh release view "$RELEASE_TAG" --json url --jq .url)"
+          echo "Release published: $url"
+          echo "[Download $RELEASE_TAG]($url)" >> "$GITHUB_STEP_SUMMARY"

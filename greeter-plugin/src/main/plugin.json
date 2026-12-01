@@ -1,0 +1,8 @@
+{
+  "id": "greeter",
+  "name": "Greeter",
+  "version": "1.0.0",
+  "author": "Example",
+  "entryClass": "dev.example.greeter.GreeterPlugin",
+  "apiVersion": 1
+}

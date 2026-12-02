@@ -6,6 +6,7 @@ import dalvik.system.PathClassLoader
 import dev.example.pluginapi.Plugin
 import dev.example.pluginapi.PluginExtension
 import dev.example.pluginapi.PluginHost
+import dev.example.pluginapi.PluginVersion
 import dev.example.pluginapi.TextTransformer
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -14,7 +15,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.util.zip.ZipFile
 
-/** An intentionally small, trusted-code plugin loader. It never extracts plugin ZIPs. */
+/** Small, trusted-code plugin loader. ZIPs stay in app-private storage. */
 class PluginManager(
     private val context: Context,
     private val log: (String) -> Unit,
@@ -26,6 +27,11 @@ class PluginManager(
         val author: String,
         val entryClass: String,
     )
+
+    data class InstallResult(val info: Info, val replacedVersion: String? = null)
+
+    class DowngradeNeedsConfirmation(val id: String, val installed: String, val candidate: String) :
+        IllegalArgumentException("Downgrade $id from $installed to $candidate requires confirmation")
 
     private class ScopedHost(
         private val id: String,
@@ -52,6 +58,7 @@ class PluginManager(
     private val directory = File(context.filesDir, "plugins").apply {
         check(exists() || mkdirs()) { "Could not create plugins directory" }
     }
+    private val preferences = context.getSharedPreferences("plugin_state", Context.MODE_PRIVATE)
     private val running = linkedMapOf<String, Running>()
 
     fun installed(): List<Info> = directory.listFiles { file -> file.extension == "zip" }
@@ -65,11 +72,30 @@ class PluginManager(
 
     fun isEnabled(id: String) = running.containsKey(id)
 
-    /** Copies a user-selected ZIP into private storage, with no executable extraction. */
-    fun install(source: Uri): Info {
+    /** Remembers enabled IDs, not class loader instances, across app launches. */
+    private fun rememberEnabled(id: String, enabled: Boolean) {
+        val ids = preferences.getStringSet("enabled", emptySet()).orEmpty().toMutableSet()
+        if (enabled) ids.add(id) else ids.remove(id)
+        preferences.edit().putStringSet("enabled", ids).apply()
+    }
+
+    fun restoreEnabled() {
+        val ids = preferences.getStringSet("enabled", emptySet()).orEmpty().toSet()
+        for (id in ids.sorted()) {
+            runCatching { startActive(id) }
+                .onFailure { log("Could not restore plugin $id: ${it.message}") }
+        }
+    }
+
+    /**
+     * Install or replace a plugin by ID. Newer versions replace automatically.
+     * Equal versions are rejected; an older version requires explicit approval.
+     * If an active plugin fails to start after replacement, restore the previous ZIP.
+     */
+    fun install(source: Uri, allowDowngrade: Boolean = false): InstallResult {
         val temporary = File.createTempFile("incoming-", ".tmp", directory)
         try {
-            // Android 14+ requires dynamic-code files to be read-only BEFORE writing them.
+            // Android 14+ dynamic code loading: mark read-only before writing bytes.
             FileOutputStream(temporary).use { output ->
                 check(temporary.setReadOnly()) { "Could not make plugin file read-only" }
                 val input = context.contentResolver.openInputStream(source)
@@ -78,34 +104,85 @@ class PluginManager(
                     val buffer = ByteArray(8192)
                     var total = 0L
                     while (true) {
-                        val read = stream.read(buffer)
-                        if (read < 0) break
-                        total += read
+                        val count = stream.read(buffer)
+                        if (count < 0) break
+                        total += count
                         require(total <= 20L * 1024 * 1024) { "Plugin ZIP exceeds 20 MiB" }
-                        output.write(buffer, 0, read)
+                        output.write(buffer, 0, count)
                     }
                 }
             }
 
-            val info = readInfo(temporary)
-            val target = File(directory, "${info.id}.zip")
-            require(!target.exists()) { "${info.id} is already installed. Remove it first." }
-            check(temporary.renameTo(target)) { "Failed to store plugin ZIP" }
-            return info
+            val incoming = readInfo(temporary)
+            val target = File(directory, "${incoming.id}.zip")
+            val previous = if (target.exists()) readInfo(target) else null
+
+            if (previous != null) {
+                val comparison = PluginVersion.compare(incoming.version, previous.version)
+                require(comparison != 0) {
+                    "${incoming.name} ${incoming.version} is already installed"
+                }
+                if (comparison < 0 && !allowDowngrade) {
+                    throw DowngradeNeedsConfirmation(incoming.id, previous.version, incoming.version)
+                }
+            }
+
+            val wasRunning = isEnabled(incoming.id)
+            // A running plugin must be stopped before its code is replaced.
+            if (wasRunning) stopActive(incoming.id)
+
+            // A backup in the SAME directory makes reverting a failed update possible.
+            val backup = File.createTempFile("backup-${incoming.id}-", ".tmp", directory)
+            check(backup.delete()) { "Could not prepare backup path" }
+            var backedUp = false
+            var installedNew = false
+            try {
+                if (previous != null) {
+                    check(target.renameTo(backup)) { "Could not back up previous plugin" }
+                    backedUp = true
+                }
+                check(temporary.renameTo(target)) { "Could not install plugin ZIP" }
+                installedNew = true
+                if (wasRunning) startActive(incoming.id)
+                if (backedUp && !backup.delete()) log("Could not delete old plugin backup")
+            } catch (error: Throwable) {
+                if (installedNew && target.exists() && !target.delete()) {
+                    log("Could not delete failed update for ${incoming.id}")
+                }
+                if (backedUp) {
+                    if (backup.renameTo(target)) {
+                        log("Restored ${previous?.name} ${previous?.version} after failed update")
+                    } else {
+                        log("ERROR: Could not restore backup at ${backup.absolutePath}")
+                    }
+                }
+                if (wasRunning && target.exists() && !isEnabled(incoming.id)) {
+                    runCatching { startActive(incoming.id) }
+                        .onFailure { log("Could not restart previous ${incoming.id}: ${it.message}") }
+                }
+                throw error
+            }
+
+            if (previous == null) log("Installed ${incoming.name} ${incoming.version}")
+            else log("Replaced ${incoming.name} ${previous.version} with ${incoming.version}")
+            return InstallResult(incoming, previous?.version)
         } finally {
-            // Only our uniquely named staging file may be removed here.
             if (temporary.exists()) temporary.delete()
         }
     }
 
     fun enable(id: String) {
-        if (isEnabled(id)) return
+        startActive(id)
+        rememberEnabled(id, true)
+    }
 
+    private fun startActive(id: String) {
+        if (isEnabled(id)) return
         val file = File(directory, "$id.zip")
         val info = readInfo(file)
         require(info.id == id) { "Plugin ID/file name mismatch" }
 
-        // The parent is the host's classloader: it owns the shared Plugin API.
+        // The parent class loader owns the shared Plugin API.
         val loader = PathClassLoader(file.absolutePath, context.classLoader)
         val clazz = loader.loadClass(info.entryClass)
         require(clazz.classLoader === loader) { "Entry class was not loaded from the plugin ZIP" }
@@ -122,7 +199,6 @@ class PluginManager(
             running[id] = Running(instance, host)
             log("Enabled ${info.name}")
         } catch (error: Throwable) {
-            // A failed start must not leave host-managed callbacks registered.
             host.deactivate()
             runCatching { instance.stop() }
             runCatching { instance.unload() }
@@ -131,6 +207,14 @@ class PluginManager(
     }
 
     fun disable(id: String) {
+        try {
+            stopActive(id)
+        } finally {
+            rememberEnabled(id, false)
+        }
+    }
+
+    private fun stopActive(id: String) {
         val state = running.remove(id) ?: return
         try {
             state.plugin.stop()
@@ -151,15 +235,14 @@ class PluginManager(
         log("Uninstalled $id")
     }
 
-    /** A simple extension point invoked explicitly by the host. */
+    /** A simple extension point: process the host text event. */
     fun processText(original: String): String {
         var result = original
         for ((id, state) in running.toMap()) {
             for (transformer in state.host.transformers.toList()) {
-                result = try {
-                    transformer.transform(result)
-                } catch (error: Throwable) {
-                    log("Callback failed in $id: ${error.message}")
+                result = try { transformer.transform(result) }
+                catch (error: Throwable) {
+                    log("Text callback failed in $id: ${error.message}")
                     result
                 }
             }
@@ -179,9 +262,9 @@ class PluginManager(
         require(className.matches(Regex("[A-Za-z_$][\\w$]*(\\.[A-Za-z_$][\\w$]*)+"))) {
             "Invalid entry class"
         }
-
-        Info(id, json.getString("name"), json.getString("version"),
-            json.getString("author"), className)
+        val version = json.getString("version")
+        PluginVersion.validate(version)
+        Info(id, json.getString("name"), version, json.getString("author"), className)
     }
 
     private fun readSmallText(input: InputStream, maxBytes: Int): String {

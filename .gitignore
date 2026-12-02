@@ -4,3 +4,6 @@
 **/build/
 local.properties
 *.iml
+*.jks
+*.keystore
+TEST/*

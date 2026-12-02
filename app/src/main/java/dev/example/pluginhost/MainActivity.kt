@@ -8,6 +8,9 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 
 /** Tiny demonstration UI: import, enable/disable, uninstall, fire an event. */
 class MainActivity : ComponentActivity() {
@@ -26,6 +29,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.enableEdgeToEdge(window)
         manager = PluginManager(this, ::log)
 
         val root = LinearLayout(this).apply {
@@ -54,7 +58,18 @@ class MainActivity : ComponentActivity() {
         logText = TextView(this).apply { text = "Ready.\n" }
         root.addView(logText)
 
-        setContentView(ScrollView(this).apply { addView(root) })
+        val scrollView = ScrollView(this).apply {
+            clipToPadding = false
+            addView(root)
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(scrollView) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+        setContentView(scrollView)
         refreshPlugins()
     }
 

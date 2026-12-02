@@ -32,7 +32,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
 
       - name: Test API and build all host APKs and plugin ZIP
-        run: ./gradlew :plugin-api:test :app:assembleDebug :greeter-plugin:makePluginZip -PbuildAbiSplits=true --stacktrace
+        run: ./gradlew :plugin-api:test :app:assembleDebug :greeter-plugin:makePluginZip :darkfont-plugin:makePluginZip -PbuildAbiSplits=true --stacktrace
 
       - name: Check plugin ZIP contents
         run: |
@@ -45,6 +45,11 @@ jobs:
               manifest = json.loads(plugin.read("plugin.json"))
               assert manifest["apiVersion"] == 1
               assert manifest["entryClass"] == "dev.example.greeter.GreeterPlugin"
+          with zipfile.ZipFile("darkfont-plugin/build/outputs/plugin/DarkFont.zip") as plugin:
+              assert "classes.dex" in plugin.namelist()
+              manifest = json.loads(plugin.read("plugin.json"))
+              assert manifest["apiVersion"] == 1
+              assert manifest["entryClass"] == "dev.example.darkfont.DarkFontPlugin"
           PY
 
       - name: Upload host APKs
@@ -58,5 +63,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: example-plugin
-          path: greeter-plugin/build/outputs/plugin/Greeter.zip
+          path: |
+            greeter-plugin/build/outputs/plugin/Greeter.zip
+            darkfont-plugin/build/outputs/plugin/DarkFont.zip
           if-no-files-found: error

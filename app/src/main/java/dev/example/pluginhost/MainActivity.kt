@@ -1,8 +1,11 @@
 package dev.example.pluginhost
 
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
-import android.app.AlertDialog
 import android.os.Bundle
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
@@ -10,13 +13,16 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import android.app.AlertDialog
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import dev.example.pluginapi.UiStyle
 
 /** Demo UI: import/update plugins; enable, disable, uninstall; apply host UI styles. */
 class MainActivity : ComponentActivity() {
     private lateinit var manager: PluginManager
+    private lateinit var root: LinearLayout
     private lateinit var pluginList: LinearLayout
     private lateinit var logText: TextView
 
@@ -29,7 +35,7 @@ class MainActivity : ComponentActivity() {
         WindowCompat.enableEdgeToEdge(window)
         manager = PluginManager(this, ::log)
 
-        val root = LinearLayout(this).apply {
+        root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(16.dp, 20.dp, 16.dp, 20.dp)
         }
@@ -122,6 +128,39 @@ class MainActivity : ComponentActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ))
+        }
+        applyUiStyle()
+    }
+
+    private fun applyUiStyle() {
+        val style = manager.processStyle(UiStyle(
+            Color.WHITE, Color.rgb(32, 33, 36),
+            Color.rgb(230, 233, 239), Color.rgb(32, 33, 36), "sans-serif"
+        ))
+        root.setBackgroundColor(style.backgroundColor)
+        window.decorView.setBackgroundColor(style.backgroundColor)
+        val font = Typeface.create(style.fontFamily, Typeface.NORMAL)
+        styleChildren(root, style, font)
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        val light = Color.luminance(style.backgroundColor) > 0.5
+        controller.isAppearanceLightStatusBars = light
+        controller.isAppearanceLightNavigationBars = light
+    }
+
+    private fun styleChildren(view: View, style: UiStyle, font: Typeface) {
+        when (view) {
+            is Button -> {
+                view.typeface = font
+                view.setTextColor(style.buttonTextColor)
+                view.backgroundTintList = ColorStateList.valueOf(style.buttonColor)
+            }
+            is TextView -> {
+                view.typeface = font
+                view.setTextColor(style.textColor)
+            }
+        }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) styleChildren(view.getChildAt(i), style, font)
         }
     }
 

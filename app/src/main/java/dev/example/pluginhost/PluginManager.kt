@@ -8,6 +8,8 @@ import dev.example.pluginapi.PluginExtension
 import dev.example.pluginapi.PluginHost
 import dev.example.pluginapi.PluginVersion
 import dev.example.pluginapi.TextTransformer
+import dev.example.pluginapi.UiStyle
+import dev.example.pluginapi.UiStyleTransformer
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -37,6 +39,7 @@ class PluginManager(
         private val id: String,
         private val logger: (String) -> Unit,
         val transformers: MutableList<TextTransformer> = mutableListOf(),
+        val styleTransformers: MutableList<UiStyleTransformer> = mutableListOf(),
     ) : PluginHost {
         private var active = true
 
@@ -47,9 +50,15 @@ class PluginManager(
             transformers.add(transformer)
         }
 
+        override fun registerUiStyleTransformer(transformer: UiStyleTransformer) {
+            check(active) { "Plugin $id has already been stopped" }
+            styleTransformers.add(transformer)
+        }
+
         fun deactivate() {
             active = false
             transformers.clear()
+            styleTransformers.clear()
         }
     }
 
@@ -235,7 +244,7 @@ class PluginManager(
         log("Uninstalled $id")
     }
 
-    /** A simple extension point: process the host text event. */
+    /** Independent callback sets: text plugins and UI plugins can coexist. */
     fun processText(original: String): String {
         var result = original
         for ((id, state) in running.toMap()) {
@@ -243,6 +252,20 @@ class PluginManager(
                 result = try { transformer.transform(result) }
                 catch (error: Throwable) {
                     log("Text callback failed in $id: ${error.message}")
+                    result
+                }
+            }
+        }
+        return result
+    }
+
+    fun processStyle(original: UiStyle): UiStyle {
+        var result = original
+        for ((id, state) in running.toMap()) {
+            for (transformer in state.host.styleTransformers.toList()) {
+                result = try { requireNotNull(transformer.transform(result)) }
+                catch (error: Throwable) {
+                    log("Style callback failed in $id: ${error.message}")
                     result
                 }
             }

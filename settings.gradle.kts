@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "AndroidPluginExample"
-include(":app", ":plugin-api", ":greeter-plugin")
+include(":app", ":plugin-api", ":greeter-plugin", ":darkfont-plugin")

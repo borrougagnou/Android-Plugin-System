@@ -15,6 +15,7 @@ public class PluginContractTest {
             @Override public void registerTextTransformer(TextTransformer transformer) {
                 callbacks.add(transformer);
             }
+            @Override public void registerUiStyleTransformer(UiStyleTransformer transformer) {}
         };
 
         class Example extends Plugin {
@@ -36,4 +37,23 @@ public class PluginContractTest {
         plugin.unload();
         assertEquals(4, plugin.calls);
     }
+    @Test
+    public void textAndStyleExtensionsAreIndependent() {
+        final List<TextTransformer> text = new ArrayList<>();
+        final List<UiStyleTransformer> styles = new ArrayList<>();
+        PluginHost host = new PluginHost() {
+            @Override public void log(String message) {}
+            @Override public void registerTextTransformer(TextTransformer cb) { text.add(cb); }
+            @Override public void registerUiStyleTransformer(UiStyleTransformer cb) { styles.add(cb); }
+        };
+        host.registerTextTransformer(value -> value + "!");
+        host.registerUiStyleTransformer(previous -> new UiStyle(
+                0xff121212, 0xffeeeeee, 0xff333333, 0xffffffff, "monospace"));
+        assertEquals("Hello!", text.get(0).transform("Hello"));
+        UiStyle styled = styles.get(0).transform(new UiStyle(
+                0xffffffff, 0xff222222, 0xffcccccc, 0xff222222, "sans-serif"));
+        assertEquals("monospace", styled.fontFamily);
+        assertEquals(0xff121212, styled.backgroundColor);
+    }
+
 }

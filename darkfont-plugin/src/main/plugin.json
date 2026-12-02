@@ -1,0 +1,8 @@
+{
+  "id": "darkfont",
+  "name": "Dark Font",
+  "version": "1.0.0",
+  "author": "Example",
+  "entryClass": "dev.example.darkfont.DarkFontPlugin",
+  "apiVersion": 1
+}
